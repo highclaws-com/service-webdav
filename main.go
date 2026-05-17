@@ -32,6 +32,33 @@ var allowedMethods = map[string]bool{
 	"UNLOCK":    true,
 }
 
+// fakeLockSystem implements a no-op WebDAV lock system.
+// This is required to support Windows WebDAV clients (like Notepad and WPS).
+// Windows editors use a sequence of: PUT -> LOCK -> DELETE (with lock token) -> PUT.
+// A real lock system blocks the DELETE step, causing the file to remain locked
+// and subsequent saves to fail.
+type fakeLockSystem struct{}
+
+func (fakeLockSystem) Confirm(now time.Time, name0, name1 string, conditions ...webdav.Condition) (func(), error) {
+	return func() {}, nil
+}
+
+func (fakeLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
+	return "opaquelocktoken:fake-windows-lock-token", nil
+}
+
+func (fakeLockSystem) Refresh(now time.Time, token string, duration time.Duration) (webdav.LockDetails, error) {
+	return webdav.LockDetails{
+		Root:      "/",
+		Duration:  duration,
+		ZeroDepth: true,
+	}, nil
+}
+
+func (fakeLockSystem) Unlock(now time.Time, token string) error {
+	return nil
+}
+
 func main() {
 	root := os.Getenv("ROOT")
 	addr := ":" + os.Getenv("PORT")
@@ -49,7 +76,7 @@ func main() {
 	handler := &webdav.Handler{
 		Prefix:     strings.TrimRight(prefix, "/"),
 		FileSystem: webdav.Dir(root),
-		LockSystem: webdav.NewMemLS(),
+		LockSystem: fakeLockSystem{},
 	}
 
 	mux := http.NewServeMux()

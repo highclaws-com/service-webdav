@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/subtle"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -16,17 +18,18 @@ import (
 )
 
 var allowedMethods = map[string]bool{
-	"OPTIONS":  true,
-	"PROPFIND": true,
-	"MKCOL":    true,
-	"GET":      true,
-	"HEAD":     true,
-	"DELETE":   true,
-	"PUT":      true,
-	"COPY":     true,
-	"MOVE":     true,
-	"LOCK":     true,
-	"UNLOCK":   true,
+	"OPTIONS":   true,
+	"PROPFIND":  true,
+	"MKCOL":     true,
+	"GET":       true,
+	"HEAD":      true,
+	"DELETE":    true,
+	"PUT":       true,
+	"PROPPATCH": true,
+	"COPY":      true,
+	"MOVE":      true,
+	"LOCK":      true,
+	"UNLOCK":    true,
 }
 
 func main() {
@@ -84,6 +87,10 @@ func main() {
 		}
 
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		if r.Method == "PROPPATCH" {
+			handlePropPatch(w, r)
+			return
+		}
 
 		handler.ServeHTTP(w, r)
 	})
@@ -106,6 +113,80 @@ func authorized(r *http.Request, token string) bool {
 	}
 	_, password, ok := r.BasicAuth()
 	return ok && subtle.ConstantTimeCompare([]byte(password), []byte(token)) == 1
+}
+
+func handlePropPatch(w http.ResponseWriter, r *http.Request) {
+	props, err := propPatchNames(r)
+	if err != nil {
+		http.Error(w, "invalid PROPPATCH body", http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	_, _ = w.Write([]byte(propPatchResponse(r.URL.EscapedPath(), props)))
+}
+
+func propPatchNames(r *http.Request) ([]xml.Name, error) {
+	decoder := xml.NewDecoder(r.Body)
+	props := make([]xml.Name, 0)
+	inProp := false
+	propDepth := 0
+
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			if err == io.EOF {
+				return props, nil
+			}
+			return nil, err
+		}
+
+		switch t := token.(type) {
+		case xml.StartElement:
+			if inProp {
+				if propDepth == 0 {
+					props = append(props, t.Name)
+				}
+				propDepth++
+			} else if t.Name.Local == "prop" {
+				inProp = true
+				propDepth = 0
+			}
+		case xml.EndElement:
+			if inProp {
+				if propDepth == 0 && t.Name.Local == "prop" {
+					inProp = false
+				} else if propDepth > 0 {
+					propDepth--
+				}
+			}
+		}
+	}
+}
+
+func propPatchResponse(href string, props []xml.Name) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+	b.WriteString(`<D:multistatus xmlns:D="DAV:"><D:response><D:href>`)
+	b.WriteString(xmlEscape(href))
+	b.WriteString(`</D:href><D:propstat><D:prop>`)
+	for i, prop := range props {
+		if prop.Space == "" || prop.Space == "DAV:" {
+			b.WriteString("<D:" + prop.Local + "/>")
+			continue
+		}
+		prefix := "Z" + strconv.Itoa(i)
+		b.WriteString("<" + prefix + ":" + prop.Local + " xmlns:" + prefix + `="` + xmlEscape(prop.Space) + `"/>`)
+	}
+	b.WriteString(`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+	return b.String()
+}
+
+func xmlEscape(value string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(value))
+	return b.String()
 }
 
 func cleanNamespacePath(escapedPath string) (string, error) {

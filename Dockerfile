@@ -11,5 +11,5 @@ RUN apk add --no-cache su-exec shadow \
     && addgroup -g 1000 agent \
     && adduser -D -u 1000 -G agent agent
 COPY --from=build /webdav /usr/local/bin/webdav
-EXPOSE 8079
+EXPOSE 8090
 CMD ["webdav"]

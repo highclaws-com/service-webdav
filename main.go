@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -118,6 +121,12 @@ func main() {
 			handlePropPatch(w, r)
 			return
 		}
+		// The library's PUT truncates the file and writes in place, so a failed
+		// save (e.g. a full disk) leaves it empty or cut off.
+		if r.Method == "PUT" {
+			atomicPut(w, r, handler)
+			return
+		}
 
 		handler.ServeHTTP(w, r)
 	})
@@ -140,6 +149,43 @@ func authorized(r *http.Request, token string) bool {
 	}
 	_, password, ok := r.BasicAuth()
 	return ok && subtle.ConstantTimeCompare([]byte(password), []byte(token)) == 1
+}
+
+func atomicPut(w http.ResponseWriter, r *http.Request, h *webdav.Handler) {
+	ctx, fs := r.Context(), h.FileSystem
+	name := strings.TrimPrefix(r.URL.Path, h.Prefix)
+	// Keep the existing file's mode (e.g. 0755 run.sh stays executable);
+	// new files get 0666 minus umask, usually 0644.
+	perm := os.FileMode(0666)
+	if fi, err := fs.Stat(ctx, name); err == nil {
+		perm = fi.Mode().Perm()
+	}
+	// Same folder so the rename stays on one filesystem; a fixed-length name
+	// so a 250-byte dst file name still fits: report.txt -> .put-XXXX.
+	tmp := path.Join(path.Dir(name), ".put-"+rand.Text())
+	f, err := fs.OpenFile(ctx, tmp, os.O_WRONLY|os.O_CREATE, perm)
+	if err == nil {
+		// Write the uploaded content to temp file .put-XXXX; dst file is untouched.
+		_, err = io.Copy(f, r.Body)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err == nil {
+		// Atomically mv the fully written temp file .put-XXXX onto dst file.
+		err = fs.Rename(ctx, tmp, name)
+	}
+	if err == nil {
+		w.WriteHeader(http.StatusCreated)
+	} else {
+		// rm -f the partial temp file .put-XXXX; dst file is untouched.
+		fs.RemoveAll(ctx, tmp)
+		status := http.StatusInternalServerError
+		if errors.Is(err, syscall.ENOSPC) {
+			status = http.StatusInsufficientStorage
+		}
+		http.Error(w, http.StatusText(status), status)
+	}
 }
 
 func handlePropPatch(w http.ResponseWriter, r *http.Request) {
